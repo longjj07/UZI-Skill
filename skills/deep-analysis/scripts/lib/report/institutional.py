@@ -61,7 +61,8 @@ def _numeric_series(values) -> list[float]:
 
 
 def trap_color_emoji(level: str) -> tuple[str, str]:
-    if "证据不足" in level or "未评分" in level:
+# v3.9.6 · 「数据不足 / 证据不足」是中性缺数据，不能落进末尾的 red 兜底被渲染成高风险
+    if any(k in level for k in ("证据不足", "数据不足", "未评分", "⚪")):
         return "gray", "⚪"
     if "🟢" in level or "安全" in level:
         return "green", "🟢"
@@ -78,11 +79,21 @@ def trap_color_emoji(level: str) -> tuple[str, str]:
 # ═══════════════════════════════════════════════════════════════
 
 def _render_dcf_block(dim20: dict) -> str:
+    _sym = dim20.get("currency_symbol") or "¥"
     """DCF methodology + WACC breakdown + sensitivity heatmap."""
     dim20 = escape_payload(dim20)
     dcf = (dim20 or {}).get("dcf") or {}
     if not dcf or "intrinsic_per_share" not in dcf:
         return '<div class="dcf-block"><p class="muted">DCF 数据缺失</p></div>'
+
+    if dcf.get("applicable") is False:
+        reason = escape_text(_safe(dcf.get("reason"), "该行业不适用 FCF-DCF：净债桥与自由现金流口径均不成立"))
+        return (
+            '<div class="dcf-block" style="background:#f8fafc;border:1px dashed #cbd5e1;'
+            'border-radius:12px;padding:16px 20px;margin:16px 0">'
+            '<p class="muted" style="margin:0"><strong>DCF 不适用</strong> · '
+            f'{escape_text(_safe(dcf.get("verdict"), "结构性不适用"))}：{reason}</p></div>'
+        )
 
     if dcf.get("intrinsic_per_share") is None:
         verdict = escape_text(_safe(dcf.get("verdict"), "亏损期自由现金流为负，DCF 无法收敛"))
@@ -91,6 +102,18 @@ def _render_dcf_block(dim20: dict) -> str:
         return (
             '<div class="dcf-block"><p class="muted">'
             f'DCF 暂不可用：{verdict}。亏损期请结合 PB 分位、LBO 与 Comps 估值交叉判断。'
+            '</p></div>'
+        )
+
+    # v3.9.5 · 银行/保险等主体：引擎给的股本口径为 0 → 每股内在价值算成 0，
+    # 会渲染出"内在价值 $0.0 / 安全边际 +0.0% / 敏感性表全 0"这种假数字。
+    # 命中时直接标注不适用，而不是把 0 当成估值结论显示。
+    if not _number(dcf.get("intrinsic_per_share")) and not _number(dcf.get("shares_yi")):
+        return (
+            '<div class="dcf-block"><p class="muted">'
+            '<strong>DCF 不适用</strong>：引擎未取得股本口径（shares=0），'
+            '净债桥与每股折算均不成立。高杠杆金融主体请改用 '
+            'P/B ≈ (RoTE − g) / (CoE − g)、P/TNAV 与股息率锚定，不要引用本页 FCF-DCF 数字。'
             '</p></div>'
         )
 
@@ -140,7 +163,7 @@ def _render_dcf_block(dim20: dict) -> str:
                 else:
                     color = "#e5e7eb"; fg = "#111"
                     display_val = numeric_val
-                value_prefix = "" if display_val == "—" else "¥"
+                value_prefix = "" if display_val == "—" else _sym
                 cells += f'<td style="background:{color};color:{fg};padding:6px 10px;text-align:center;font-weight:700">{value_prefix}{display_val}</td>'
             axis_label = wacc_axis[i] if i < len(wacc_axis) else "—"
             body += f'<tr><th style="padding:6px 8px;background:#f3f4f6;font-size:12px">WACC {axis_label}</th>{cells}</tr>'
@@ -162,7 +185,7 @@ def _render_dcf_block(dim20: dict) -> str:
       </div>
       <div class="dcf-summary" style="display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px">
         <div><div style="font-size:11px;color:#6b7280">WACC</div><div style="font-size:22px;font-weight:800;color:#111">{wacc_pct:.2f}%</div><div style="font-size:10px;color:#9ca3af">k_e {ke_pct:.1f}% · k_d {kd_pct:.1f}%</div></div>
-        <div><div style="font-size:11px;color:#6b7280">内在价值 / 股</div><div style="font-size:22px;font-weight:800;color:#111">¥{intrinsic}</div><div style="font-size:10px;color:#9ca3af">vs 当前 ¥{cur_px}</div></div>
+        <div><div style="font-size:11px;color:#6b7280">内在价值 / 股</div><div style="font-size:22px;font-weight:800;color:#111">{_sym}{intrinsic}</div><div style="font-size:10px;color:#9ca3af">vs 当前 {_sym}{cur_px}</div></div>
         <div><div style="font-size:11px;color:#6b7280">安全边际</div><div style="font-size:22px;font-weight:800;color:{sm_color}">{sm:+.1f}%</div><div style="font-size:10px;color:#9ca3af">{verdict}</div></div>
         <div><div style="font-size:11px;color:#6b7280">终值占 EV</div><div style="font-size:22px;font-weight:800;color:#111">{tv_pct}%</div><div style="font-size:10px;color:#9ca3af">高度依赖 g</div></div>
       </div>
@@ -179,6 +202,7 @@ def _render_dcf_block(dim20: dict) -> str:
 
 
 def _render_comps_block(dim20: dict) -> str:
+    _sym = dim20.get("currency_symbol") or "¥"
     dim20 = escape_payload(dim20)
     comps = (dim20 or {}).get("comps") or {}
     if not comps or "peer_stats" not in comps:
@@ -211,7 +235,7 @@ def _render_comps_block(dim20: dict) -> str:
         </tr>'''
 
     implied_rows = "".join(
-        f'<div style="display:inline-block;margin-right:20px"><span style="color:#6b7280;font-size:11px">{k}</span><div style="font-size:20px;font-weight:800">¥{v}</div></div>'
+        f'<div style="display:inline-block;margin-right:20px"><span style="color:#6b7280;font-size:11px">{k}</span><div style="font-size:20px;font-weight:800">{_sym}{v}</div></div>'
         for k, v in implied.items()
     ) or '<span class="muted">—</span>'
 
@@ -243,6 +267,14 @@ def _render_lbo_block(dim20: dict) -> str:
     lbo = (dim20 or {}).get("lbo") or {}
     if not lbo:
         return ""
+    if lbo.get("applicable") is False:
+        return (
+            '<div class="lbo-block" style="background:#f8fafc;border:1px dashed #cbd5e1;'
+            'border-radius:12px;padding:16px 20px;margin:16px 0">'
+            '<p class="muted" style="margin:0"><strong>LBO 不适用</strong> · '
+            f'{escape_text(_safe(lbo.get("verdict"), "结构性不适用"))}：'
+            f'{escape_text(_safe(lbo.get("note"), "该行业没有 EBITDA 口径，杠杆收购模型不成立"))}</p></div>'
+        )
     irr = _number(lbo.get("irr_pct"))
     moic = _safe(lbo.get("moic"))
     verdict = lbo.get("verdict", "")
@@ -276,6 +308,7 @@ def _render_lbo_block(dim20: dict) -> str:
 
 
 def _render_initiating_coverage(dim21: dict) -> str:
+    _sym = dim21.get("currency_symbol") or "¥"
     dim21 = escape_payload(dim21)
     ic = (dim21 or {}).get("initiating_coverage") or {}
     if not ic: return ""
@@ -291,7 +324,7 @@ def _render_initiating_coverage(dim21: dict) -> str:
         ("#10b981" if "买入" in rating or "增持" in rating else
          ("#f59e0b" if "持有" in rating else "#ef4444"))
     )
-    target_display = f"¥{tp}" if is_rated and _number(tp) > 0 else "—"
+    target_display = f"{_sym}{tp}" if is_rated and _number(tp) > 0 else "—"
     upside_display = f"{_number(ups):+.1f}%" if is_rated else "—"
     pillars = ic.get("investment_thesis") or []
     risks = ic.get("key_risks") or []
@@ -316,7 +349,7 @@ def _render_initiating_coverage(dim21: dict) -> str:
       <div style="display:flex;gap:24px;margin-bottom:14px;padding:12px;background:#f9fafb;border-radius:8px">
         <div><div style="font-size:11px;color:#6b7280">RATING</div><div style="font-size:18px;font-weight:800;color:{rating_color}">{rating}</div></div>
         <div><div style="font-size:11px;color:#6b7280">TARGET</div><div style="font-size:18px;font-weight:800">{target_display}</div></div>
-        <div><div style="font-size:11px;color:#6b7280">CURRENT</div><div style="font-size:18px;font-weight:800">¥{cur}</div></div>
+        <div><div style="font-size:11px;color:#6b7280">CURRENT</div><div style="font-size:18px;font-weight:800">{_sym}{cur}</div></div>
         <div><div style="font-size:11px;color:#6b7280">UPSIDE</div><div style="font-size:18px;font-weight:800;color:{rating_color}">{upside_display}</div></div>
       </div>
       <div style="padding:10px;background:#f0f9ff;border-left:3px solid #0369a1;margin-bottom:14px;font-size:13px;line-height:1.6">{ic.get("executive_summary", "")}</div>
@@ -335,6 +368,7 @@ def _render_initiating_coverage(dim21: dict) -> str:
 
 
 def _render_ic_memo(dim22: dict) -> str:
+    _sym = dim22.get("currency_symbol") or "¥"
     dim22 = escape_payload(dim22)
     ic = (dim22 or {}).get("ic_memo") or {}
     sections = ic.get("sections") or {}
@@ -354,7 +388,7 @@ def _render_ic_memo(dim22: dict) -> str:
         scen_html += f'''
         <div style="border:1px solid #e5e7eb;border-radius:8px;padding:10px">
           <div style="font-size:11px;color:#6b7280;font-weight:700">{s.get("scenario", "—")} · p={_safe(s.get("probability_pct"))}%</div>
-          <div style="font-size:20px;font-weight:800;margin:4px 0">¥{_safe(s.get("price_target"))}</div>
+          <div style="font-size:20px;font-weight:800;margin:4px 0">{_sym}{_safe(s.get("price_target"))}</div>
           <div style="font-size:13px;font-weight:700;color:{ret_color}">{ret:+.1f}%</div>
           <div style="font-size:10px;color:#9ca3af;margin-top:4px">{s.get("assumptions", "")}</div>
         </div>'''
@@ -704,6 +738,20 @@ def _render_institutional_section(raw: dict) -> str:
 
     if not (d20 or d21 or d22):
         return '<div class="muted" style="padding:20px;text-align:center;color:#9ca3af">Task 1.5 机构建模数据缺失 · 请运行 compute_deep_methods</div>'
+
+    # v3.9.7 · 币种符号按市场推导。此前 DCF / Comps / LBO / 首次覆盖 全部硬编码 "¥"，
+    # 对美股/港股标的会把美元金额印成人民币符号（5.29 万亿美元市值显示为「¥…」）。
+    basic = (dims.get("0_basic") or {}).get("data") or {}
+    _cur = str(basic.get("currency") or "").upper()
+    _mkt = str(raw.get("market") or "").upper()
+    if _cur == "USD" or (_mkt in ("U", "US") and not _cur):
+        sym = "$"
+    elif _cur == "HKD":
+        sym = "HK$"
+    else:
+        sym = "¥"
+    for _d in (d20, d21, d22):
+        _d.setdefault("currency_symbol", sym)
 
     return (
         _render_dcf_block(d20) +

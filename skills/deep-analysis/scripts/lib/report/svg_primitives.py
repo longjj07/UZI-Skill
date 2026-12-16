@@ -457,6 +457,20 @@ def svg_peer_table(rows: list) -> str:
     """HTML comparison table. rows = [{name, pe, pb, roe, revenue_growth, is_self}, ...]"""
     if not rows:
         return ""
+
+    def _cell(v, pct: bool = False) -> str:
+        """v3.9.7 · 键存在但值为 None 时 `r.get(k, "—")` 会渲染成字面量「None」；
+        0.2–0.6 这类小数也应显示为百分比。"""
+        if v is None or v == "" or (isinstance(v, str) and v.strip() in ("—", "-", "None", "nan")):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return str(v)
+        if pct:
+            return f"{f * 100:.1f}%" if abs(f) <= 3 else f"{f:.1f}%"
+        return f"{f:g}"
+
     head = '''<tr style="background:#f8fafc">
   <th style="text-align:left;padding:8px 10px;font-family:Fira Code;font-size:9px;color:#64748b;font-weight:700;border-bottom:2px solid #e2e8f0">公司</th>
   <th style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:9px;color:#64748b;font-weight:700;border-bottom:2px solid #e2e8f0">PE</th>
@@ -470,10 +484,10 @@ def svg_peer_table(rows: list) -> str:
         row_style = 'background:#fef3c7;font-weight:700' if is_self else 'background:#ffffff'
         body += f'''<tr style="{row_style}">
   <td style="padding:8px 10px;font-family:Fira Sans;font-size:12px;color:#0f172a;border-bottom:1px solid #f1f5f9">{'⭐ ' if is_self else ''}{r.get("name", "")}</td>
-  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{r.get("pe", "—")}</td>
-  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{r.get("pb", "—")}</td>
-  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{r.get("roe", "—")}</td>
-  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{r.get("revenue_growth", "—")}</td>
+  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{_cell(r.get("pe"))}</td>
+  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{_cell(r.get("pb"))}</td>
+  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{_cell(r.get("roe"), pct=True)}</td>
+  <td style="text-align:right;padding:8px 10px;font-family:Fira Code;font-size:11px;color:#0f172a;border-bottom:1px solid #f1f5f9">{_cell(r.get("revenue_growth"), pct=True)}</td>
 </tr>'''
     return f'<table style="width:100%;border-collapse:collapse;font-family:Fira Sans">{head}{body}</table>'
 

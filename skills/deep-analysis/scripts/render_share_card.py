@@ -32,7 +32,8 @@ def render(ticker: str, selector: str = "#share-card", out_name: str = "share-ca
         browser = p.chromium.launch(**browser_launch_kwargs())
         ctx = browser.new_context(device_scale_factor=scale, viewport={"width": 1280, "height": 800})
         page = ctx.new_page()
-        page.goto(f"file:///{html_path.resolve().as_posix()}")
+        page.goto(f"file:///{html_path.resolve().as_posix()}",
+                  wait_until="domcontentloaded", timeout=60000)
         page.evaluate("document.fonts && document.fonts.ready")
 
         # Move the hidden element into the viewport so it can be screenshotted

@@ -61,10 +61,16 @@ def build_initiating_coverage(
     if dcf_intrinsic > 0:
         targets.append(("DCF", dcf_intrinsic))
     if comps_result:
+        # PB 法对回购压低净资产的标的不成立：ROE 极高（>50%）意味着 BVPS 已失真，
+        # 套同业 PB 会把隐含价压到现价的零头，进而把目标价带偏。
+        _last_roe = _num((fin.get("roe_history") or [0])[-1]) if fin.get("roe_history") else 0
         implied = comps_result.get("implied_price") or {}
         for k, v in implied.items():
-            if _num(v) > 0:
-                targets.append((k, _num(v)))
+            if _num(v) <= 0:
+                continue
+            if _last_roe > 50 and "pb" in str(k).lower():
+                continue
+            targets.append((k, _num(v)))
     if targets:
         blended = round(sum(t[1] for t in targets) / len(targets), 2)
     else:
@@ -122,10 +128,11 @@ def build_initiating_coverage(
             value = _num(v)
             if value <= 0:
                 continue
+            _excluded = _last_roe > 50 and "pb" in str(k).lower()
             valuation_bridge.append({
                 "method": f"Comps ({k})",
                 "value": value,
-                "rationale": f"同行中位数估值法",
+                "rationale": "PB 法未计入目标价：ROE>50%，回购压低净资产使 BVPS 失真" if _excluded else "同行中位数估值法",
             })
     if targets:
         valuation_bridge.append({

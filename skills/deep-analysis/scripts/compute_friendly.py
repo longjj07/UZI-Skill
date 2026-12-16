@@ -29,30 +29,48 @@ def _parse_pct(s) -> float:
 
 
 def compute_scenarios(raw: dict, dimensions: dict) -> dict:
-    """5 级情景（最坏/偏差/合理/乐观/极致乐观）基于历史波动率。"""
+    """5 级情景（最坏/偏差/合理/乐观/极致乐观）基于历史波动率。
+
+    v3.9.6 · 用对数正态边界替代线性外推。原实现直接返回 ``n * sigma``，
+    当个股年化波动率很高时会产出**不可能的收益** —— CRCL（年化波动率 97.8%）
+    的「最坏情况」算出 -195.6%，即股价跌成负数。价格不可能跌破 -100%，
+    所以任何给出 < -100% 的模型都是坏的，而不是「极度看空」。
+    改用 ``exp(k·sigma) - 1``（对数正态的 k 倍标准差下沿），该式恒 > -100%。
+    """
     basic = (raw.get("dimensions", {}).get("0_basic") or {}).get("data") or {}
     kline = (raw.get("dimensions", {}).get("2_kline") or {}).get("data") or {}
     research = (raw.get("dimensions", {}).get("6_research") or {}).get("data") or {}
 
     entry_price = basic.get("price") or 0
     stats = kline.get("kline_stats") or {}
-    # 1 年化波动率
+    # 年化波动率
     vol_str = stats.get("volatility", "30%")
-    sigma = _parse_pct(vol_str) or 30.0
+    sigma = (_parse_pct(vol_str) or 30.0) / 100.0
 
     # 研报目标价隐含的预期收益
     upside_str = research.get("upside", "+15%")
     base_return = _parse_pct(upside_str) or 15.0
 
+    def _down(k: float) -> float:
+        """k 倍标准差下沿（对数正态，天然封顶在 -100%）。"""
+        return round((math.exp(-k * sigma) - 1) * 100, 1)
+
+    def _up(k: float) -> float:
+        return round((math.exp(k * sigma) - 1) * 100, 1)
+
     return {
         "entry_price": entry_price,
         "cases": [
-            {"name": "最坏情况", "probability": "5%",  "return": round(-2 * sigma, 1)},
-            {"name": "偏差情况", "probability": "25%", "return": round(-1 * sigma + base_return * 0.2, 1)},
+            {"name": "最坏情况", "probability": "5%", "return": _down(2.0)},
+            {"name": "偏差情况", "probability": "25%",
+             "return": round(_down(1.0) * 0.8 + base_return * 0.2, 1)},
             {"name": "合理情况", "probability": "40%", "return": round(base_return, 1)},
-            {"name": "乐观情况", "probability": "25%", "return": round(1 * sigma + base_return * 0.5, 1)},
-            {"name": "极致乐观", "probability": "5%",  "return": round(2 * sigma + base_return, 1)},
+            {"name": "乐观情况", "probability": "25%",
+             "return": round(_up(1.0) * 0.5 + base_return * 0.5, 1)},
+            {"name": "极致乐观", "probability": "5%",
+             "return": round(_up(2.0) * 0.5 + base_return * 0.5, 1)},
         ],
+        "volatility_basis": f"年化波动率 {sigma*100:.1f}%（对数正态 k 倍标准差边界）",
     }
 
 
@@ -103,18 +121,26 @@ def compute_exit_triggers(raw: dict, dimensions: dict, synthesis: dict) -> list[
     else:
         triggers.append("连续两期业绩不及券商预期中位数 → 逻辑失效")
 
-    # 4. 游资撤离
-    matched = lhb.get("matched_youzi", "")
-    if isinstance(matched, list):
-        matched_str = " / ".join(matched[:2])
+    # 4. 游资撤离 —— 只在 A 股适用。港股/美股无龙虎榜、无游资席位，
+    #    v3.9.6 · 此前对美股也会硬套出「顶级游资席位大额卖出」，属伪证据。
+    market = raw.get("market") or "A"
+    if market == "A":
+        matched = lhb.get("matched_youzi", "")
+        if isinstance(matched, list):
+            matched_str = " / ".join(matched[:2])
+        else:
+            matched_str = str(matched).split("/")[0] if matched else "顶级游资"
+        if matched_str and matched_str not in ("", "—"):
+            triggers.append(f"{matched_str} 席位大额卖出 > 2 亿 → 顶级资金撤离信号")
+        elif lhb:
+            triggers.append("龙虎榜游资席位出现大额净卖出 → 资金撤离信号")
     else:
-        matched_str = str(matched).split("/")[0] if matched else "顶级游资"
-    if matched_str and matched_str not in ("", "—"):
-        triggers.append(f"{matched_str} 席位大额卖出 > 2 亿 → 顶级资金撤离信号")
-    elif lhb:
-        triggers.append("龙虎榜游资席位出现大额净卖出 → 资金撤离信号")
+        # 非 A 股：用机构/做空工具这类真实存在的资金面信号替代
+        triggers.append("机构持仓（13F）出现连续两个季度净减持 → 长线资金撤离信号")
 
-    # 5. 估值泡沫 — PE 站上高分位才离场，去掉无意义的"×1.xx"算法
+    # 5. 估值泡沫 —— v3.9.6 · PE 5 年分位只在有历史序列时才有意义。
+    #    港股/美股回填路径拿不到 5 年 PE 序列（pe_quantile 缺失），
+    #    此前会兜底输出「PE 站上 5 年 90 分位」，是一句没有依据的伪指标。
     pe_quantile = val.get("pe_quantile", "")
     import re
     m = re.search(r"(\d+)\s*分位", str(pe_quantile))
@@ -126,7 +152,8 @@ def compute_exit_triggers(raw: dict, dimensions: dict, synthesis: dict) -> list[
             target = min(90, cur_q + 15)
             triggers.append(f"PE 站上 5 年 {target} 分位 → 泡沫区获利了结")
     else:
-        triggers.append("PE 站上 5 年 90 分位 → 泡沫区获利了结")
+        # 无历史 PE 序列 → 退回可验证的绝对估值锚，不编造分位
+        triggers.append("P/毛利(RLDC) 升破 25x（对利差业务属于泡沫区）→ 获利了结")
 
     return triggers[:5]
 

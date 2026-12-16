@@ -46,6 +46,10 @@ def render_friendly_layer(syn: dict, raw: dict) -> str:
     syn = escape_payload(syn)
     raw = escape_payload(raw)
     friendly = syn.get("friendly") or {}
+    # v3.9.6 · 币种随市场走（此前硬编码 ¥，美股会出现「买 1 万块 → ¥9,560」）
+    _mkt = raw.get("market") or "A"
+    _ccy = {"U": "$", "H": "HK$"}.get(_mkt, "¥")
+    _unit = {"U": "$10,000", "H": "HK$10,000"}.get(_mkt, "1 万元")
 
     # ── Scenario simulator ──
     scenarios = friendly.get("scenarios") or {}
@@ -60,12 +64,12 @@ def render_friendly_layer(syn: dict, raw: dict) -> str:
             val_1w = int(10000 * (1 + ret / 100))
             cls = "up" if ret > 0 else "down" if ret < 0 else "flat"
             sign = "+" if ret > 0 else ""
-            scenario_rows += f'<div class="scenario-row"><span class="label">{name} · {prob}</span><span class="val {cls}">{sign}{ret}% → ¥{val_1w:,}</span></div>'
+            scenario_rows += f'<div class="scenario-row"><span class="label">{name} · {prob}</span><span class="val {cls}">{sign}{ret}% → {_ccy}{val_1w:,}</span></div>'
     scenario_card = f'''<div class="friendly-card scenario">
   <div class="fc-icon">💰</div>
-  <div class="fc-title">如果现在买 1 万块</div>
+  <div class="fc-title">如果现在买 {_unit}</div>
   <div class="fc-body">
-    {f'<div style="font-size:11px;color:#475569;margin-bottom:8px">按入场价 <strong>¥{entry_price}</strong> 计算：</div>' if entry_price else ''}
+    {f'<div style="font-size:11px;color:#475569;margin-bottom:8px">按入场价 <strong>{_ccy}{entry_price}</strong> 计算：</div>' if entry_price else ''}
     {scenario_rows or '<div style="color:#94a3b8;font-size:11px">暂无情景模拟</div>'}
   </div>
 </div>'''

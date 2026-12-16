@@ -29,6 +29,29 @@ class Rule:
     fail_msg: str = ""  # e.g. "ROE 仅 11.8%，不达持续 15% 标准"
 
 
+def _must(features: dict, key: str):
+    """取一个必须有值的特征；缺失（None）时抛错 → 评估器按「数据缺失」跳过该规则。
+
+    v3.9.5 · 修一类固定伪证据：`f.get(key, False) is False` 这种写法在 key 存在但
+    值为 None 时返回 False（None is False → False），于是把「字段没抓到」当成
+    「检查未通过」判负。典型受害：查诺斯『审计有保留意见』（audit_qualified 无数据源）、
+    伯里『高管大规模减持』（insider_selling_recent 无数据源）。
+    """
+    value = features.get(key)
+    if value is None:
+        raise ValueError(f"feature unavailable: {key}")
+    return value
+
+
+def _must_any(features: dict, *keys: str):
+    """同 `_must`，但允许一组别名键（取第一个非 None 的值）。"""
+    for key in keys:
+        value = features.get(key)
+        if value is not None:
+            return value
+    raise ValueError(f"features unavailable: {keys}")
+
+
 def _known_fcf(features: dict) -> bool:
     """Return FCF direction, or raise so the evaluator skips an unknown rule."""
     if not features.get("fcf_known"):
@@ -100,7 +123,7 @@ GRAHAM_RULES = [
 
 FISHER_RULES = [
     Rule("industry_growing", "行业有市场潜力", 3,
-         check=lambda f: f.get("industry_is_growing", False),
+         check=lambda f: _must(f, "industry_is_growing") is True,
          pass_msg="{industry_lifecycle} 有潜力",
          fail_msg="行业不在成长期"),
     Rule("profitability", "盈利能力优秀", 3,
@@ -139,7 +162,9 @@ MUNGER_RULES = [
          pass_msg="PE 分位 {pe_quantile_5y} 够便宜",
          fail_msg="PE 分位 {pe_quantile_5y}，等更便宜"),
     Rule("psych_no_mania", "情绪未过热 (trap 安全)", 2,
-         check=lambda f: f.get("is_safe", True) and not f.get("rsi_overbought", False),
+         # v3.9.6 · _must：杀猪盘扫描零证据时 is_safe=None → 跳过该规则，
+         # 而不是把「没查到」当成「情绪过热」判负
+         check=lambda f: _must(f, "is_safe") and not f.get("rsi_overbought", False),
          pass_msg="市场情绪理性",
          fail_msg="市场情绪过热"),
 ]
@@ -237,7 +262,7 @@ ONEIL_RULES = [
          pass_msg="距 60 日高点 {pct_from_60d_high:.1f}%",
          fail_msg="距 60 日高点 {pct_from_60d_high:.1f}%"),
     Rule("l_industry_leader", "L: 行业领先 (industry 成长期)", 2,
-         check=lambda f: f.get("industry_is_growing", False),
+         check=lambda f: _must(f, "industry_is_growing") is True,
          pass_msg="行业 {industry_lifecycle}",
          fail_msg="行业非成长期"),
     Rule("i_institutional", "I: 机构持股增加 (有基金经理持仓)", 2,
@@ -274,7 +299,7 @@ THIEL_RULES = [
 WOOD_RULES = [
     Rule("s_curve", "行业处于 S 曲线拐点 (TAM > 20%/年)", 5,
          # v2.13.3 · 字段名统一为 industry_growth（stock_features 口径）
-         check=lambda f: (f.get("industry_growth") or f.get("industry_growth_pct", 0)) > 20,
+         check=lambda f: _must_any(f, "industry_growth", "industry_growth_pct") > 20,
          pass_msg="行业增速 {industry_growth:.0f}% — S 曲线拐点",
          fail_msg="行业增速 {industry_growth:.0f}% < 20%，增长太慢"),
     Rule("innovation_platform", "属于 ARK 颠覆式创新平台", 5,
@@ -369,7 +394,7 @@ DRUCK_RULES = [
          pass_msg="利率 {macro_rate_cycle}",
          fail_msg="流动性不利"),
     Rule("macro_theme", "宏观主题明确", 3,
-         check=lambda f: f.get("industry_is_growing", False),
+         check=lambda f: _must(f, "industry_is_growing") is True,
          pass_msg="{industry_lifecycle}",
          fail_msg="无明确主题"),
     Rule("high_conviction", "12-18 月后盈利可见 (研报共识)", 4,
@@ -508,7 +533,7 @@ ZHUSHAOXING_RULES = [
          pass_msg="3Y CAGR {revenue_growth_3y_cagr:.1f}%",
          fail_msg="长期成长不足"),
     Rule("industry_momentum", "行业处于成长期", 3,
-         check=lambda f: f.get("industry_is_growing", False),
+         check=lambda f: _must(f, "industry_is_growing") is True,
          pass_msg="行业 {industry_lifecycle}",
          fail_msg="行业非成长期"),
     Rule("low_turnover_fit", "低换手适配 (波动 < 50%)", 2,
@@ -538,14 +563,15 @@ FENGLIU_RULES = [
          pass_msg="预期差 {upside_to_target:.0f}%",
          fail_msg="预期差不大"),
     Rule("common_sense", "符合常识 (安全 + 正现金流)", 2,
-         check=lambda f: f.get("is_safe", True) and _known_fcf(f),
+         # v3.9.6 · 同 psych_no_mania：trap 零证据时跳过，不当成「常识有疑问」
+         check=lambda f: _must(f, "is_safe") and _known_fcf(f),
          pass_msg="常识判断 OK",
          fail_msg="常识有疑问"),
 ]
 
 DENGXIAOFENG_RULES = [
     Rule("cycle_position", "产能周期位置好", 3,
-         check=lambda f: not f.get("industry_in_decline", False),
+         check=lambda f: _must(f, "industry_in_decline") is False,
          pass_msg="产能周期 {industry_lifecycle}",
          fail_msg="周期位置不利"),
     Rule("value_creation", "企业价值创造 (ROIC > 10%)", 4,
@@ -841,7 +867,7 @@ CHAMATH_RULES = [
          pass_msg="TAM ≥ $100bn · 大池子",
          fail_msg="TAM 不够大 · 给不出 10x"),
     Rule("path_to_profit", "盈利路径清晰", 4,
-         check=lambda f: f.get("gross_margin", 0) > 35 or f.get("net_margin", 0) > 0,
+         check=lambda f: (f.get("gross_margin") or 0) > 35 or f.get("net_margin", 0) > 0,
          pass_msg="毛利率 {gross_margin:.0f}% · 路径清晰",
          fail_msg="毛利率 {gross_margin:.0f}% · 看不到盈利路径"),
     Rule("not_a_meme", "非纯叙事 meme", 3,
@@ -864,7 +890,7 @@ BURRY_RULES = [
          pass_msg="PE {pe_ttm:.0f} · PS {ps:.1f} · 未在 Burry 空头清单",
          fail_msg="PE {pe_ttm:.0f} · PS {ps:.1f} · 估值泡沫风险"),
     Rule("insider_not_selling", "高管未在大规模减持", 4,
-         check=lambda f: f.get("insider_selling_recent", False) is False,
+         check=lambda f: _must(f, "insider_selling_recent") is False,
          pass_msg="近期无高管减持 · 内部信号 OK",
          fail_msg="近期高管减持 · Burry 大空信号"),
     Rule("debt_not_explosive", "债务可控", 3,
@@ -888,7 +914,7 @@ CHANOS_RULES = [
          pass_msg="CEO 不在 X/媒体过度推销",
          fail_msg="CEO 过度推销 · Chanos 经典空头信号"),
     Rule("audited_clean", "审计无保留", 5,
-         check=lambda f: f.get("audit_qualified", False) is False,
+         check=lambda f: _must(f, "audit_qualified") is False,
          pass_msg="审计 clean · 无保留意见",
          fail_msg="审计有保留意见 · 立即怀疑"),
     Rule("cash_matches_eps", "现金匹配利润", 5,
@@ -993,7 +1019,7 @@ MUSK_RULES = [
          pass_msg="{industry} · 适合第一性原理打法",
          fail_msg="{industry} · 不是 Musk 第一性能颠覆的"),
     Rule("vertical_integration", "垂直整合度高", 4,
-         check=lambda f: f.get("vertical_integration_score", 0) >= 6 or f.get("gross_margin", 0) >= 20,
+         check=lambda f: f.get("vertical_integration_score", 0) >= 6 or (f.get("gross_margin") or 0) >= 20,
          pass_msg="垂直整合明显 · 成本结构可控",
          fail_msg="外包/松散 · 不是 Musk 风格"),
     Rule("manufacturing_scale", "制造规模 / 量产", 4,

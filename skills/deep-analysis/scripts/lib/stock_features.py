@@ -76,10 +76,28 @@ def _min(values: list, default: float = 0.0) -> float:
 def _market_cap_to_yi(v, default=0.0) -> float:
     """Normalize market cap to 亿.
 
-    Fetchers may emit "4572.2亿" or raw yuan like 457223467965.5. Downstream
-    models expect 亿; treating yuan as 亿 collapses per-share DCF to near zero.
+    Fetchers may emit "4572.2亿", "3459.8亿美元", "24427.3亿" or a raw currency
+    value like 457223467965.5. Downstream models expect 亿; treating yuan as 亿
+    collapses per-share DCF to near zero.
+
+    v3.9.5 · 原实现只靠 ``_f`` 剥掉「亿」，遇到「亿美元 / 亿港元」这类带币种的
+    字符串会整串解析失败 → 返回 0（美股/港股回填口径常见）→ 股本=0 → DCF 每股
+    内在价值变 0、市值类规则误判为「市值 0 亿」。改为先正则抽数字 + 单位。
     """
-    n = _f(v, default)
+    if v in (None, "", "—", "-"):
+        return default
+    s = str(v).strip().replace(",", "")
+    m = re.search(r"([\d]+(?:\.\d+)?)", s)
+    if not m:
+        return default
+    try:
+        n = float(m.group(1))
+    except (TypeError, ValueError):
+        return default
+    if "万亿" in s:
+        return n * 10000
+    if "亿" in s:
+        return n
     return n / 1e8 if n > 1_000_000 else n
 
 
@@ -199,12 +217,14 @@ def extract_features(raw: dict, dims: dict) -> dict:
 
     # Financial health
     health = fin.get("financial_health") or {}
-    f["current_ratio"] = _f(health.get("current_ratio"))
+    # v3.9.5 · 缺失时置 None（此前兜底 0）—— 银行没有「流动比率」科目，
+    # 0 会被格雷厄姆『流动比率 > 2』读成一条真实看空证据。
+    f["current_ratio"] = _f(health.get("current_ratio"), default=None)
     f["debt_ratio"] = _f(health.get("debt_ratio"))
     f["fcf_margin"] = _f(health.get("fcf_margin"))
     f["ocf_to_net_income_ratio"] = _f(
         fin.get("ocf_to_net_income_ratio") or health.get("ocf_to_net_income_ratio"),
-        default=0,
+        default=None,
     )
     f["roic"] = _f(health.get("roic"))
 
@@ -218,7 +238,14 @@ def extract_features(raw: dict, dims: dict) -> dict:
         f["roe_quality"] = str(_dupont.get("roe_quality", ""))  # margin_driven/leverage_driven/balanced
 
     # Dividend
-    f["consecutive_dividend_years"] = len(div_years)
+    # v3.9.5 · 分红历史只在 A 股路径被抓取：港股/美股回填的 financials 没有
+    # ``dividend_years`` 字段。直接 len([])=0 会输出「分红记录仅 0 年」这种伪证据
+    # （汇丰连续分红 20+ 年）。区分「真不分红」与「没抓到」：
+    #   字段存在（哪怕是空 list）→ 用真实年数；字段整体缺失 → None（规则跳过）。
+    if "dividend_years" in fin and fin.get("dividend_years") is not None:
+        f["consecutive_dividend_years"] = len(div_years)
+    else:
+        f["consecutive_dividend_years"] = None
     f["dividend_yield"] = _f(basic.get("dividend_yield_ttm"))
     f["total_dividend_5y_per_10"] = sum(_f(v) for v in div_amounts[-5:])
 
@@ -267,6 +294,9 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["pe"] = _f(basic.get("pe_ttm")) or _f(valuation.get("pe"))
     f["pb"] = _f(basic.get("pb")) or _f(valuation.get("pb"))
     f["pe_x_pb"] = f["pe"] * f["pb"]
+# 没有历史 PE 序列时 parse_percentile 返回 None（而非兜底 50）——「50 分位」会让
+    # buffett/munger/duan/fengliu 等评委凭空得到一个"PE 在中位、缺乏安全边际"的
+    # fail，也会让 dim10 打出"5 年 50 分位"的结论。None → 规则按"数据缺失"跳过。
     from lib.valuation_fields import parse_percentile
     f["pe_quantile_5y"] = parse_percentile(valuation.get("pe_quantile"))
     f["industry_pe"] = _f(valuation.get("industry_pe"))
@@ -276,14 +306,23 @@ def extract_features(raw: dict, dims: dict) -> dict:
     m = re.search(r"([\d\.]+)", dcf_str)
     if m:
         f["dcf_intrinsic_yi"] = float(m.group(1))
-    f["safety_margin"] = (f["dcf_intrinsic_yi"] - f["market_cap_yi"]) / f["market_cap_yi"] * 100 if f["market_cap_yi"] > 0 else 0
+    # v3.9.5 · 没有可用的 DCF 内在值时 safety_margin 置 None（此前兜底 0 →
+    # 卡拉曼『内在价值折扣 > 30%』直接判 fail，等于用「估值模型不可用」当看空证据）。
+    if f["dcf_intrinsic_yi"] > 0 and f["market_cap_yi"] > 0:
+        f["safety_margin"] = (f["dcf_intrinsic_yi"] - f["market_cap_yi"]) / f["market_cap_yi"] * 100
+    else:
+        f["safety_margin"] = None
 
     # ─────────────── PEERS ───────────────
     peer_table = peers.get("peer_table") or []
     peer_pes = [_f(p.get("pe")) for p in peer_table if not p.get("is_self") and _f(p.get("pe")) > 0]
     f["peers_count"] = len(peer_table)
     f["peer_avg_pe"] = sum(peer_pes) / len(peer_pes) if peer_pes else 0
-    f["vs_peer_avg_pe"] = (f["pe"] - f["peer_avg_pe"]) / f["peer_avg_pe"] * 100 if f["peer_avg_pe"] > 0 else 0
+    # v3.9.5 · 同行池为空时置 None（此前 0 → 邓普顿『相对同行便宜』用 0 判 fail，
+    # 输出『PE 高于同行均值』这条并不存在的证据）
+    f["vs_peer_avg_pe"] = (
+        (f["pe"] - f["peer_avg_pe"]) / f["peer_avg_pe"] * 100 if f["peer_avg_pe"] > 0 else None
+    )
     f["is_industry_leader"] = False  # needs more data
     # industry ranking (if peers sorted by market cap)
     if peer_table:
@@ -291,16 +330,24 @@ def extract_features(raw: dict, dims: dict) -> dict:
         f["industry_rank"] = self_idx + 1 if self_idx >= 0 else 0
 
     # ─────────────── RESEARCH (SELL-SIDE) ───────────────
-    f["research_coverage"] = _f(research.get("coverage_count")) or _f(research.get("report_count"))
-    f["buy_rating_pct"] = _f(research.get("buy_rating_pct"))
-    f["target_price_avg"] = _f(research.get("target_price_avg"))
+    # v3.9.5 · 研报聚合为空时置 None（此前兜底 0 → 林奇/费雪把「没抓到研报」
+    # 读成「研报买入率仅 0%」，是一条不存在的看空证据）
+    if research.get("coverage_count") or research.get("report_count") or research.get("buy_rating_pct"):
+        f["research_coverage"] = _f(research.get("coverage_count")) or _f(research.get("report_count"))
+        f["buy_rating_pct"] = _f(research.get("buy_rating_pct"))
+        f["target_price_avg"] = _f(research.get("target_price_avg"))
+    else:
+        f["research_coverage"] = None
+        f["buy_rating_pct"] = None
+        f["target_price_avg"] = None
     f["consensus_eps_2026"] = _f(research.get("consensus_eps_2026"))
     f["consensus_pe_2026"] = _f(research.get("consensus_pe_2026"))
     # Upside vs current
-    if f["price"] > 0 and f["target_price_avg"] > 0:
+    _tp = f["target_price_avg"]
+    if f["price"] > 0 and _tp and _tp > 0:
         f["upside_to_target"] = (f["target_price_avg"] - f["price"]) / f["price"] * 100
     else:
-        f["upside_to_target"] = 0
+        f["upside_to_target"] = None
     # Forward growth implied by 2026 forecast vs 2024 EPS
     eps_latest = _f(basic.get("eps"))
     if eps_latest > 0 and f["consensus_eps_2026"] > 0:
@@ -308,11 +355,17 @@ def extract_features(raw: dict, dims: dict) -> dict:
     else:
         f["consensus_growth_to_2026"] = 0
 
-    # ─────────────── INDUSTRY ───────────────
-    f["industry_growth_pct"] = _f(industry.get("growth"))
+    # ─────────────── INDUSTRY ──────────────
+    f["industry_growth_pct"] = _f(industry.get("growth"), default=None)
     f["industry_lifecycle"] = str(industry.get("lifecycle", "—"))
-    f["industry_is_growing"] = "成长" in f["industry_lifecycle"]
-    f["industry_in_decline"] = "衰退" in f["industry_lifecycle"]
+    # v3.9.5 · 生命周期字段缺失（"—"）时不再判 False —— 费雪/林奇/欧奈尔等
+    # 「行业处于成长期」规则会把它读成真实看空；None → 规则跳过。
+    if f["industry_lifecycle"] in ("—", "-", "", "None", "nan"):
+        f["industry_is_growing"] = None
+        f["industry_in_decline"] = None
+    else:
+        f["industry_is_growing"] = "成长" in f["industry_lifecycle"]
+        f["industry_in_decline"] = "衰退" in f["industry_lifecycle"]
 
     # ─────────────── CAPITAL FLOW ───────────────
     # Main-flow features are assigned once in apply_feature_evidence.
@@ -359,7 +412,7 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["youzi_net_buy_lhb"] = _f(inst_vs.get("youzi_net"), None)
 
     # ─────────────── SENTIMENT ───────────────
-    f["sentiment_heat"] = _f(sentiment.get("thermometer_value"))
+    f["sentiment_heat"] = _f(sentiment.get("thermometer_value"), default=None)
     f["sentiment_positive_pct"] = _f(sentiment.get("positive_pct"))
     f["sentiment_label"] = str(sentiment.get("sentiment_label", "中性"))
 
@@ -402,14 +455,25 @@ def extract_features(raw: dict, dims: dict) -> dict:
     latest_ni = _last(fin.get("net_profit_history") or [])
     f["eps"] = round(latest_ni / f["shares_outstanding_yi"], 3) if f["shares_outstanding_yi"] > 0 else 0
     # BVPS = equity / shares
-    eq = _f(f.get("equity_yi"), 0)
+    # v3.9.7 · 原实现读 f.get("equity_yi")，但该键要到 20 行之后才被赋值 →
+    # bvps 恒等于 0（所有标的）。改为直接从 financial_health 取净资产。
+    _health_eq = (fin.get("financial_health") or {}).get("equity")
+    eq = _f(_health_eq, 0)
     f["bvps"] = round(eq / f["shares_outstanding_yi"], 3) if f["shares_outstanding_yi"] > 0 else 0
     # v3.9.4 · FCF：优先用真实经营现金流（fetch_financials 提供 operating_cash_flow_yi），
     # 缺失时才回退到净利×0.8 代理。fcf_positive 基于真实 OCF 判断——
     # 此前净利为正但现金流失血的公司会被误报 FCF 正（Codex P1）
+    # v3.9.7 · 若回填方提供了扣资本开支后的 free_cash_flow_yi，优先用它（真正的 FCF）；
+    # 否则沿用 OCF 口径，行为与旧版一致。
+    _real_fcf_raw = fin.get("free_cash_flow_yi")
     _real_ocf_raw = fin.get("operating_cash_flow_yi")
-    _real_ocf = _f(_real_ocf_raw)
-    f["fcf_known"] = _real_ocf_raw is not None
+    if _real_fcf_raw is None:
+        _real_ocf_raw_used = _real_ocf_raw
+    else:
+        _real_ocf_raw_used = _real_fcf_raw
+    _real_ocf = _f(_real_ocf_raw_used)
+    f["fcf_known"] = _real_ocf_raw_used is not None
+    f["fcf_basis"] = "fcf" if _real_fcf_raw is not None else ("ocf" if _real_ocf_raw is not None else None)
     if f["fcf_known"]:
         f["fcf_latest_yi"] = round(_real_ocf, 2)
     else:
@@ -434,7 +498,9 @@ def extract_features(raw: dict, dims: dict) -> dict:
     # Gross margin (%) · v3.9.4 · 不再用 net_margin+18 捏造 —— 缺数据时置 0，
     # 依赖毛利率的规则按"无数据"判 fail（此前 35% 净利率会被造出 53% 毛利率，让
     # gurley/chamath/jensen_huang 的毛利率阈值误 pass）
-    f["gross_margin"] = _f(fin.get("gross_margin")) if _f(fin.get("gross_margin")) else 0
+    # v3.9.5 · 缺数据时改置 None：银行为主的行业本就没有毛利率科目，"判 fail"
+    # 仍会输出「毛利率 0% · 单位经济不健康」这类伪证据。None → 规则跳过。
+    f["gross_margin"] = _f(fin.get("gross_margin"), default=None)
     # PS ratio
     rev = f.get("revenue_latest_yi", 0)
     f["ps"] = round(mcap / rev, 2) if rev > 0 else 0
@@ -442,14 +508,16 @@ def extract_features(raw: dict, dims: dict) -> dict:
 
     # industry_growth: 从 industry.growth 文本 regex 解析百分比
     # industry.growth 可能是 "25%/年"/"+30%"/"25"/字典{growth:"25%"} 等格式
+    # v3.9.5 · 解析不到时置 None（不再兜底 0）—— 否则「行业增速 0% < 20%」会成为
+    # 一条并不存在的证据（美股/港股行业映射缺失时常见）。None → 规则跳过。
     _growth_raw = industry.get("growth")
     if isinstance(_growth_raw, (int, float)):
         f["industry_growth"] = float(_growth_raw)
     elif isinstance(_growth_raw, str):
         _gm = re.search(r"([+\-]?\d{1,3}(?:\.\d+)?)\s*%", _growth_raw)
-        f["industry_growth"] = float(_gm.group(1)) if _gm else 0.0
+        f["industry_growth"] = float(_gm.group(1)) if _gm else None
     else:
-        f["industry_growth"] = 0.0
+        f["industry_growth"] = None
 
     # market_share: 真实 = 公司市值 / 行业总市值 × 100
     # 数据源：basic.market_cap (亿) + industry.cninfo_metrics.total_mcap_yi (亿)
@@ -544,7 +612,7 @@ def extract_features(raw: dict, dims: dict) -> dict:
         _inflection += 0.4
     if f.get("has_positive_catalyst"):
         _inflection += 0.3
-    if f.get("industry_growth", 0) >= 20:
+    if (f.get("industry_growth") or 0) >= 20:
         _inflection += 0.3
     _inflection = min(_inflection, 1.0)
 

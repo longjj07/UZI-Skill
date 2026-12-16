@@ -96,12 +96,46 @@ def compute_dcf(features: dict, assumptions: dict | None = None) -> dict:
         "beta": DEFAULT_BETA,
         "tax": DEFAULT_TAX,
         "target_debt_ratio": 0.30,
+        # v3.9.7 · 贴现率输入可覆盖（默认值不变 = 行为零差异）。美股/港股回填时
+        # 无风险利率不是中国 10Y 国债利率：不覆盖就会用 rf=2.5% 算出偏低的 WACC，
+        # 并在 methodology_log 里印一条与事实不符的"WACC 推导"。
+        "rf": DEFAULT_RF,
+        "erp": DEFAULT_ERP,
+        "cost_of_debt_pretax": 0.045,
     }
     a.update(assumptions or {})
 
+    # v3.9.5 · 金融业（银行/保险/证券/信托）不适用 FCF-DCF：
+    # ① 存款是经营负债而非融资负债 → 净债桥（total_debt − cash）口径不成立；
+    # ② FCF = 经营现金流 − 资本开支 对以资产负债表为产品的机构没有经济含义；
+    # ③ 拿不到 total_debt/cash 时按 0 处理 → EV≈股权价值 → 高杠杆主体被系统性高估。
+    # 直接返回「不适用」，让报告显示原因，而不是印一个 $0.0 或混币种的天价数字。
+    _ind = str(features.get("industry") or "")
+    _FIN_KEYWORDS = ("银行", "保险", "证券", "信托", "金融", "bank", "insurance", "broker", "asset management")
+    if _ind and any(k.lower() in _ind.lower() for k in _FIN_KEYWORDS):
+        return {
+            "method": "DCF (2-stage + Gordon Growth terminal)",
+            "applicable": False,
+            "verdict": "结构性不适用（金融业）",
+            "intrinsic_per_share": None,
+            "safety_margin_pct": None,
+            "reason": (
+                "银行/保险等金融主体以资产负债表为产品：存款属经营负债，净债桥不成立；"
+                "FCF 口径无经济含义。正确锚为 P/B ≈ (RoTE − g) / (CoE − g)、P/TNAV 与股息率。"
+            ),
+            "assumptions": a,
+            "methodology_log": [
+                "DCF 跳过 · 行业=" + _ind[:40],
+                "原因：金融业净债桥与 FCF 口径均不成立",
+                "替代锚：P/B ≈ (RoTE − g) / (CoE − g) · P/TNAV · 股息率 · 可比银行倍数",
+            ],
+        }
+
     # WACC
     wacc_info = compute_wacc(
-        beta=a["beta"], tax=a["tax"], target_debt_ratio=a["target_debt_ratio"],
+        rf=a["rf"], erp=a["erp"], beta=a["beta"], tax=a["tax"],
+        cost_of_debt_pretax=a["cost_of_debt_pretax"],
+        target_debt_ratio=a["target_debt_ratio"],
     )
     wacc = wacc_info["wacc"]
 

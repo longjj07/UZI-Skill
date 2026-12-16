@@ -96,16 +96,22 @@ def _viz_trap(raw: dict) -> str:
 
 def _viz_valuation(raw: dict) -> str:
     import re
-    q_str = str(raw.get("pe_quantile", ""))
+    q_str = str(raw.get("pe_quantile", "") or "")
     m = re.search(r'(\d+)', q_str)
-    val = int(m.group(1)) if m else 50
-    color = COLOR_BULL if val < 30 else (COLOR_GOLD if val < 70 else COLOR_BEAR)
+    val = int(m.group(1)) if m else None
     pe = raw.get("pe", "—")
     industry_pe = raw.get("industry_pe", "—")
-    dcf = raw.get("dcf", "—")
+    dcf = raw.get("dcf") or "—"
 
-    # Gauge
-    viz = f'<div style="text-align:center">{svg_gauge(val, 100, "PE 5 年分位数", color=color, unit="%")}</div>'
+    # Gauge · v3.9.5 · 无历史 PE 序列时不再兜底成 50%（那会凭空造出一个"中位"结论）
+    if val is None:
+        viz = ('<div style="text-align:center;padding:14px 8px;border:1px dashed #cbd5e1;'
+               'border-radius:8px;font-family:Fira Code;font-size:11px;color:#94a3b8">'
+               'PE 5 年分位 · 数据暂缺<br>'
+               '<span style="font-size:10px">未取到历史 PE 序列，不做分位推断</span></div>')
+    else:
+        color = COLOR_BULL if val < 30 else (COLOR_GOLD if val < 70 else COLOR_BEAR)
+        viz = f'<div style="text-align:center">{svg_gauge(val, 100, "PE 5 年分位数", color=color, unit="%")}</div>'
 
     # PE Band historical chart
     pe_hist = raw.get("pe_history", [])
@@ -396,10 +402,13 @@ def _viz_industry(raw: dict) -> str:
     tam = raw.get("tam", "—")
     penetration = raw.get("penetration", "—")
     lifecycle = raw.get("lifecycle", "—")
-    # parse growth pct
+    # 显式 growth_pct 优先；否则从叙述里抓第一个数字（叙述以数字开头时易抓错，如"25 大行"）
     import re
-    m = re.search(r'(\d+)', str(growth))
-    growth_val = int(m.group(1)) if m else 0
+    if raw.get("growth_pct") is not None:
+        growth_val = int(float(raw["growth_pct"]))
+    else:
+        m = re.search(r'(\d+)', str(growth))
+        growth_val = int(m.group(1)) if m else 0
     gauge = svg_gauge(min(growth_val, 100), 100, "行业增速 %", color=COLOR_BULL if growth_val > 15 else COLOR_GOLD)
     tail = f'''<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px;text-align:center">
   <div style="padding:6px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px">
@@ -594,6 +603,16 @@ def _viz_moat(raw: dict) -> str:
         "intangible": "无形", "switching": "转换", "network": "网络",
         "scale": "规模", "efficient_scale": "有效规模",
     }
+    # v3.9.5 · 四维全部「—」时不再画一个恒定 2 分的小五边形（视觉上像"护城河很弱"，
+    # 实际是采集缺失）。改为显式标注未评估，定性结论交给 agent 的 dim_commentary。
+    _vals = [raw.get(k) for k in ("intangible", "switching", "network", "scale")]
+    _has_evidence = any(v not in (None, "", "—", "-") for v in _vals)
+    if not _has_evidence and not (raw.get("scores") or {}):
+        return ('<div style="padding:14px 8px;text-align:center;border:1px dashed #cbd5e1;border-radius:8px">'
+                '<div style="font-family:Fira Code;font-size:11px;color:#94a3b8">五维护城河 · 未评估</div>'
+                '<div style="font-size:10px;color:#94a3b8;margin-top:4px">'
+                '无形 / 转换成本 / 网络 / 规模 / 有效规模 均未检索到可引用证据</div></div>')
+
     values = []
     labels = []
     for k, lbl in cats.items():

@@ -42,7 +42,10 @@ from lib.deep_analysis_methods import (
 def compute_dim_20(features: dict, raw: dict) -> dict:
     """DCF + Comps + 3-stmt + LBO packaged as dim 20."""
     features = sanitize_features(features)
-    dcf = compute_dcf(features)
+    # v3.9.7 · agent 可经 raw["dcf_assumptions"] 覆盖 DCF 假设（默认为 None = 行为零差异）。
+    # 引擎默认假设是 A 股口径（10% 增长 / rf 2.5%），对增速 90%+ 或美股标的会给出
+    # 与事实不符的内在价值与安全边际。
+    dcf = compute_dcf(features, raw.get("dcf_assumptions") or None)
     three_stmt = project_three_stmt(features)
     lbo = quick_lbo(features)
 

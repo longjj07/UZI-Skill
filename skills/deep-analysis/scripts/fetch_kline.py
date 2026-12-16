@@ -236,10 +236,33 @@ def _extract_for_viz(klines: list[dict]) -> dict:
 
     # stats
     stats: dict = {}
-    if len(closes) >= 252:
+    # v3.9.5 · ytd_return 此前算的是「最近 252 个交易日」涨幅，却挂着 YTD（年初至今）
+    # 的标签：汇丰 ADR 被写成 +53.5%，真实日历年内只有 +32.8%。改按交易日历切年份，
+    # 以上一年最后一个交易日收盘为基准；无日期字段时退回 252 交易日口径。
+    _ytd_done = False
+    if dates and len(dates) == len(closes):
+        cur_year = dates[-1][:4] if dates[-1][:4].isdigit() else ""
+        if cur_year:
+            base_idx = None
+            for i in range(len(dates) - 1, -1, -1):
+                if dates[i][:4] < cur_year and closes[i]:
+                    base_idx = i
+                    break
+            if base_idx is not None:
+                ytd_return = (closes[-1] - closes[base_idx]) / closes[base_idx] * 100
+                stats["ytd_return"] = f"{ytd_return:+.1f}%"
+                stats["ytd_basis"] = f"日历年内（基准 {dates[base_idx]} 收盘）"
+                _ytd_done = True
+    if not _ytd_done and len(closes) >= 252:
         ytd_idx = max(0, len(closes) - 252)
         ytd_return = (closes[-1] - closes[ytd_idx]) / closes[ytd_idx] * 100
         stats["ytd_return"] = f"{ytd_return:+.1f}%"
+        stats["ytd_basis"] = "最近 252 个交易日（无日期字段）"
+    # 252 交易日口径单独留一个字段，供分位/动量类规则参考，不与 YTD 混用
+    if len(closes) >= 252:
+        _t252 = closes[-252]
+        if _t252:
+            stats["return_252d"] = f"{(closes[-1] - _t252) / _t252 * 100:+.1f}%"
     if len(closes) >= 20:
         # annualized volatility
         rets = [(closes[i] / closes[i - 1] - 1) for i in range(1, len(closes))]

@@ -360,6 +360,9 @@ def check_valuation_sanity(ctx: dict) -> list[Issue]:
     vm = _get_dim(ctx, "20_valuation_models")
     if not vm: return issues
     dcf = vm.get("dcf") or {}
+    # v3.9.5 · 金融业等结构性不适用的 DCF（applicable=False）不算缺陷
+    if dcf.get("applicable") is False:
+        return issues
     iv = dcf.get("intrinsic_per_share", dcf.get("intrinsic_value_per_share", 0))
     if iv in (None, 0, "—"):
         issues.append(Issue(

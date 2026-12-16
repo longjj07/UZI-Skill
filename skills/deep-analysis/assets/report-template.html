@@ -546,6 +546,7 @@ body::after {
 .bento.safety-card.yellow { background: var(--gold-tint); border-color: var(--neon-gold); }
 .bento.safety-card.orange { background: #fed7aa; border-color: var(--warning-amber); }
 .bento.safety-card.red    { background: var(--bear-tint); border-color: var(--bear-red); }
+.bento.safety-card.gray   { background: #eef2f7; border-color: #94a3b8; }   /* v3.9.6 · 数据不足（中性，非风险） */
 .safety-icon { font-size: 40px; line-height: 1; }
 .safety-text strong { display: block; font-family: 'Fira Sans', sans-serif; font-weight: 700; color: var(--text-bright); font-size: 16px; margin-bottom: 4px; }
 .safety-text span { color: var(--text-mid); font-size: 11px; line-height: 1.5; }
@@ -3117,25 +3118,25 @@ section[id], div[id^="dim-"], .dim-card[id] { scroll-margin-top: 20px; }
 
       <!-- 投票分布 -->
       <div style="text-align:left;margin-bottom:14px;padding:12px;background:#f9fafb;border-radius:10px">
-        <div style="font-size:11px;color:#6b7280;margin-bottom:8px;letter-spacing:1px">51 位大佬投票</div>
+        <div style="font-size:11px;color:#6b7280;margin-bottom:8px;letter-spacing:1px">{{PANEL_TOTAL}} 位评委 · {{PANEL_ACTIVE}} 票有效</div>
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
           <span style="font-size:11px;color:#6b7280;width:40px">看多</span>
           <div style="flex:1;height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden">
-            <div style="height:100%;background:#10b981;width:calc({{BULL_COUNT}} / {{TOTAL_COUNT}} * 100%)"></div>
+            <div style="height:100%;background:#10b981;width:calc({{BULL_COUNT}} / {{PANEL_ACTIVE}} * 100%)"></div>
           </div>
           <span style="font-size:12px;font-weight:700;color:#10b981;width:30px">{{BULL_COUNT}}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
           <span style="font-size:11px;color:#6b7280;width:40px">中性</span>
           <div style="flex:1;height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden">
-            <div style="height:100%;background:#94a3b8;width:calc({{NEUT_COUNT}} / {{TOTAL_COUNT}} * 100%)"></div>
+            <div style="height:100%;background:#94a3b8;width:calc({{NEUT_COUNT}} / {{PANEL_ACTIVE}} * 100%)"></div>
           </div>
           <span style="font-size:12px;font-weight:700;color:#6b7280;width:30px">{{NEUT_COUNT}}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
           <span style="font-size:11px;color:#6b7280;width:40px">看空</span>
           <div style="flex:1;height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden">
-            <div style="height:100%;background:#ef4444;width:calc({{BEAR_COUNT}} / {{TOTAL_COUNT}} * 100%)"></div>
+            <div style="height:100%;background:#ef4444;width:calc({{BEAR_COUNT}} / {{PANEL_ACTIVE}} * 100%)"></div>
           </div>
           <span style="font-size:12px;font-weight:700;color:#ef4444;width:30px">{{BEAR_COUNT}}</span>
         </div>
@@ -3199,7 +3200,7 @@ section[id], div[id^="dim-"], .dim-card[id] { scroll-margin-top: 20px; }
     <div class="sc-verdict">{{VERDICT_LABEL}}</div>
   </div>
 
-  <div class="sc-section-title">// 50 位大佬投票</div>
+  <div class="sc-section-title">// {{PANEL_TOTAL}} 位评委 · {{PANEL_ACTIVE}} 票有效</div>
   <div class="sc-votes">
     <!-- INJECT_VOTE_BARS -->
   </div>

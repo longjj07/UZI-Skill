@@ -362,6 +362,21 @@ from lib.report.institutional import (  # noqa: E402, F401
 )
 
 
+def _render_inline_bold(html_src: str) -> str:
+    """把正文里的 `**x**` 渲染成 <strong>x</strong>，但跳过 <pre> 原始数据块。
+
+    v3.9.7 · agent 写进 dim 注释 / narrative_override 的强调标记此前会原样显示成星号。
+    只处理成对的 `**`，且不触碰 <pre>…</pre>（raw JSON dump 保持逐字保真）。
+    """
+    import re as _re
+    parts = _re.split(r"(<pre\b.*?</pre>)", html_src, flags=_re.S | _re.I)
+    for _i, _part in enumerate(parts):
+        if _part[:5].lower() == "<pre" or _part[:6].lower() == "</pre>":
+            continue
+        parts[_i] = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", _part, flags=_re.S)
+    return "".join(parts)
+
+
 def assemble(ticker: str) -> Path:
     syn = read_task_output(ticker, "synthesis")
     raw = read_task_output(ticker, "raw_data")
@@ -496,6 +511,8 @@ def assemble(ticker: str) -> Path:
         "{{BULL_SIGNAL_CN}}": {"bullish": "看多", "neutral": "中性", "bearish": "看空"}.get(divide.get("bull_signal", ""), "看多"),
         "{{BEAR_SIGNAL_CN}}": {"bullish": "看多", "neutral": "中性", "bearish": "看空"}.get(divide.get("bear_signal", ""), "看空"),
         "{{TOTAL_COUNT}}": str(len(investors)),
+        "{{PANEL_TOTAL}}": str(len(investors)),
+        "{{PANEL_ACTIVE}}": str(bull_count + neut_count + bear_count),
         "{{MARKET_STATUS}}": market_state.get("label", ""),
         "{{MARKET_STATUS_CLASS}}": "open" if market_state.get("is_open") else "closed",
         "{{DATA_FETCHED_AT}}": (raw.get("fetched_at") or "")[:19].replace("T", " "),
@@ -625,6 +642,11 @@ def assemble(ticker: str) -> Path:
     # （A 股符号 == ¥ 时 replace 是 no-op · 安全）
     if _currency_symbol != "¥":
         template = template.replace("¥", _currency_symbol)
+
+    # v3.9.7 · 行内粗体渲染 · agent 写进 dim 注释 / narrative 的 `**强调**` 此前
+    # 会原样显示成星号（HSBC 报告里就出现过）。这里把 `**x**` 转成 <strong>，
+    # 但**跳过 <pre> 原始数据块**，保留 JSON dump 的逐字保真。
+    template = _render_inline_bold(template)
 
     date = datetime.now().strftime("%Y%m%d")
     out_dir = Path("reports") / f"{ticker}_{date}"

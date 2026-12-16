@@ -27,6 +27,7 @@ from lib.capital_flow_history import window_net
 
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -71,13 +72,21 @@ def score_dimensions(raw: dict) -> dict:
     debt = _f(health.get("debt_ratio"))
     rev_hist = fin.get("revenue_history") or []
     growth = ((rev_hist[-1] - rev_hist[-2]) / rev_hist[-2] * 100) if len(rev_hist) >= 2 and rev_hist[-2] else 0
+    if not rev_hist and fin.get("revenue_growth_yoy") is not None:
+        # 年度营收序列未取到时，用一手披露的同比增速（9M26 vs 9M25）代替 0.0%
+        try:
+            growth = float(fin["revenue_growth_yoy"])
+        except (TypeError, ValueError):
+            growth = 0
+    # 银行/保险：资产负债率是结构常数（存款即负债），不是杠杆风险信号
+    is_financial = bool(fin.get("bank_metrics")) or bool(fin.get("debt_ratio_note"))
     score_1 = 5
     if last_roe >= 15: score_1 += 2
     elif last_roe >= 10: score_1 += 1
     elif last_roe < 5: score_1 -= 2
     if net_margin >= 15: score_1 += 1
     if growth >= 20: score_1 += 1
-    if debt >= 60: score_1 -= 1
+    if debt >= 60 and not is_financial: score_1 -= 1
     score_1 = max(1, min(10, score_1))
     reasons_pass_1 = []
     reasons_fail_1 = []
@@ -85,7 +94,9 @@ def score_dimensions(raw: dict) -> dict:
     elif last_roe < 8: reasons_fail_1.append(f"ROE 最新 {last_roe:.1f}% 偏低")
     if growth >= 20: reasons_pass_1.append(f"营收增速 {growth:.1f}%")
     elif growth < 5: reasons_fail_1.append(f"营收增速 {growth:.1f}% 停滞")
-    if debt < 40: reasons_pass_1.append(f"资产负债率 {debt:.0f}% 健康")
+    if is_financial:
+        reasons_pass_1.append(f"资产负债率 {debt:.0f}% 属银行结构常数（判别用 CET1 / MREL）")
+    elif debt < 40: reasons_pass_1.append(f"资产负债率 {debt:.0f}% 健康")
     elif debt > 60: reasons_fail_1.append(f"资产负债率 {debt:.0f}% 偏高")
     out["1_financials"] = {"score": score_1, "weight": 5,
                             "label": f"ROE {last_roe:.1f}% · 营收增速 {growth:+.1f}% · 负债率 {debt:.0f}%",
@@ -166,7 +177,19 @@ def score_dimensions(raw: dict) -> dict:
                          "reasons_fail": [] if coverage else ["缺乏覆盖"]}
 
     # 7 · 行业景气 (stub heavy qualitative)
-    out["7_industry"] = {"score": 7, "weight": 4, "label": "行业处于成长期"}
+    ind = _get("7_industry")
+    ind_growth = ind.get("growth_pct")
+    if ind_growth is None:
+        _m = re.search(r'(\d+)', str(ind.get("growth", ""))) if ind.get("growth") else None
+        ind_growth = int(_m.group(1)) if _m else None
+    ind_lifecycle = str(ind.get("lifecycle") or "")
+    if "成熟" in ind_lifecycle:
+        _ind_label = "行业处于成熟期（late-cycle）"
+    elif ind_growth is not None:
+        _ind_label = f"行业增速约 {ind_growth:.0f}%"
+    else:
+        _ind_label = "行业景气需定性评估"
+    out["7_industry"] = {"score": 7, "weight": 4, "label": _ind_label}
 
     # 8 · 原材料
     out["8_materials"] = {"score": 6, "weight": 3, "label": "原材料成本关注中"}
@@ -175,6 +198,9 @@ def score_dimensions(raw: dict) -> dict:
     out["9_futures"] = {"score": 5, "weight": 2, "label": "无强关联期货品种"}
 
     # 10 · 估值
+    # v3.9.5 · 缺 PE 历史序列时不再兜底成 50 分位（那会输出"5 年 50 分位"这种
+    # 并不存在的结论，并把同一个假数字喂给 buffett/munger/fengliu 等评委的
+    # 「PE 分位」规则）。缺数据 → 中性分 + 明示缺失。
     val = _get("10_valuation")
     from lib.valuation_fields import parse_percentile
     pe_q = parse_percentile(val.get("pe_quantile"))
@@ -188,7 +214,8 @@ def score_dimensions(raw: dict) -> dict:
     out["10_valuation"] = {"score": score_10, "weight": 5,
                             "label": f"PE {val.get('pe', '—')} · 历史分位 {pe_q if pe_q is not None else '未核验'} · 行业均值 {val.get('industry_pe', '—')}",
                             "reasons_pass": ["PE 在 5 年中位数以下"] if pe_q is not None and pe_q < 50 else [],
-                            "reasons_fail": ["PE 已在 5 年高位区"] if pe_q is not None and pe_q >= 75 else []}
+                            "reasons_fail": (["PE 已在 5 年高位区"] if pe_q is not None and pe_q >= 75
+                                             else (["未取到 5 年 PE 序列 · 不做分位判断"] if pe_q is None else []))}
 
     # 11 · 治理
     gov = _get("11_governance")
@@ -225,8 +252,8 @@ def score_dimensions(raw: dict) -> dict:
 
     # 15 · 事件
     events = _get("15_events")
-    news = events.get("news") or []
-    notices = events.get("recent_notices") or []
+    news = events.get("news") or events.get("events") or []
+    notices = events.get("recent_notices") or events.get("notable_items_arith") or []
     score_15 = 5 + min(3, len(news) // 10)
     out["15_events"] = {"score": score_15, "weight": 4,
                         "label": f"近期新闻 {len(news)} 条 · 公告 {len(notices)} 份"}
@@ -332,15 +359,23 @@ COMMENT_TEMPLATES = {
 }
 
 
-def generate_panel(dims_scored: dict, raw: dict) -> dict:
+def generate_panel(dims_scored: dict, raw: dict, agent_analysis: dict | None = None) -> dict:
     """Rule-engine-based panel — each investor's verdict cites specific
     criteria from investor_criteria.py that were hit or missed.
+
+    v3.9.8 · agent_analysis.per_investor_override 在**聚合之前**合并。
+    此前只在 generate_synthesis 里合并，而评委打分板 / 大佬群聊直接读 panel.json，
+    于是 agent 的 role-play 判决到不了展示层（jury 仍显示规则引擎原始分）。
     """
     from lib.event_integrity import sanitize_hk_events
     if sanitize_hk_events(raw):
         dims_scored.update(score_dimensions(raw))
     # Build the flat feature dict once for all 51 investors
     features = extract_features(raw, raw.get("dimensions", {}))
+
+    _pio = ((agent_analysis or {}).get("per_investor_override") or {})
+    if not isinstance(_pio, dict):
+        _pio = {}
 
     basic_ctx = (raw.get("dimensions", {}).get("0_basic") or {}).get("data") or {}
     kline_ctx = (raw.get("dimensions", {}).get("2_kline") or {}).get("data") or {}
@@ -430,6 +465,25 @@ def generate_panel(dims_scored: dict, raw: dict) -> dict:
             "position_sizing": verdict_obj.get("position_sizing", "—"),
             "what_would_change_my_mind": verdict_obj.get("what_would_change_my_mind", "—"),
         })
+
+    # v3.9.8 · agent role-play 覆盖 · 在聚合/投票汇总之前合并，并复用统一校验与模型闸门。
+    # 此前只在 generate_synthesis 里合并，评委打分板/大佬群聊直接读 panel.json 时
+    # agent 的判决到不了展示层。
+    if _pio:
+        merge_investor_overrides(investors_out, _pio)
+        for investor in investors_out:
+            _ov = _pio.get(investor.get("investor_id"))
+            if not isinstance(_ov, dict) or not _ov or investor.get("signal") == "skip":
+                continue
+            # 规则引擎的 pass/fail 是给引擎判决写的；一旦 agent 改了判决，留着就是自相矛盾
+            _pass = _ov.get("pass") if isinstance(_ov.get("pass"), list) else []
+            _fail = _ov.get("fail") if isinstance(_ov.get("fail"), list) else []
+            investor["pass"] = _pass
+            investor["fail"] = _fail
+            investor["weight_pass"] = sum(p.get("weight", 0) for p in _pass)
+            investor["weight_total"] = (
+                sum(p.get("weight", 0) for p in _pass) + sum(f.get("weight", 0) for f in _fail)
+            ) or investor.get("weight_total", 0)
 
     for investor in investors_out:
         normalize_abstention(investor)
@@ -1000,6 +1054,50 @@ def _extract_mx_text(result: dict) -> str:
     return "；".join(parts)[:300] if parts else ""
 
 
+
+
+
+def _fmt_volume(sentiment: dict) -> str:
+    """20 日平均成交量 → 人读字符串。缺失返回 "—"（不编造）。"""
+    v = sentiment.get("avg_volume_20d")
+    if not isinstance(v, (int, float)) or not v:
+        return "—"
+    return f"{v/1e6:.0f}M 股/日"
+
+
+def _battle_plan_from_zones(ag: dict, price: float, kline: dict) -> dict:
+    """v3.9.7 · BATTLE PLAN 四级数字的来源。
+
+    旧实现用固定乘数（price×0.92 / ×0.85 / ×1.25）→ 看起来像分析，实际与
+    agent 的 buy_zones 无关，报告里同时出现两套互相矛盾的价位。
+    新实现：agent 给了 buy_zones 就用它推导（entry=价值派区间、target=游资/突破位、
+    stop=entry−10%），否则退回原乘数兜底，并在 position 里写明依据。
+    """
+    zones = ((ag or {}).get("narrative_override") or {}).get("buy_zones") or {}
+    if not zones or not price:
+        return {
+            "entry": f"¥{round(price * 0.92, 2) if price else '—'}",
+            "position": "分批建仓 · 勿满仓",
+            "stop": f"¥{round(price * 0.85, 2) if price else '—'}",
+            "target": f"¥{round(price * 1.25, 2) if price else '—'}",
+        }
+    entry = (zones.get("value") or {}).get("price")
+    target = (zones.get("youzi") or {}).get("price") or (zones.get("technical") or {}).get("price")
+    stop = round(entry * 0.90, 2) if isinstance(entry, (int, float)) else None
+    ma200 = kline.get("indicators", {}).get("ma200") if isinstance(kline.get("indicators"), dict) else None
+    note = "分批建仓 · 勿满仓"
+    if isinstance(ma200, (int, float)) and ma200:
+        # 价格在 MA200 之下时，MA200 是反弹阻力而不是支撑
+        note += (f" · 关键支撑 MA200 {ma200:.2f}" if price >= ma200
+                 else f" · 上方阻力 MA200 {ma200:.2f}")
+    return {
+        "entry": f"¥{entry}" if isinstance(entry, (int, float)) else "—",
+        "position": note,
+        "stop": f"¥{stop}" if stop is not None else "—",
+        "target": f"¥{target}" if isinstance(target, (int, float)) else "—",
+    }
+
+
 def generate_synthesis(raw: dict, dims_scored: dict, panel: dict, agent_analysis: dict | None = None) -> dict:
     """Generate synthesis — merges agent_analysis.json if provided.
 
@@ -1038,7 +1136,13 @@ def generate_synthesis(raw: dict, dims_scored: dict, panel: dict, agent_analysis
         from lib.stock_style import detect_style, apply_style_weights, STYLE_LABELS, STYLE_EXPLANATIONS
         from lib.stock_features import extract_features
         feat_for_style = extract_features(raw, dims_scored)
-        style_label = detect_style(feat_for_style, raw)
+        # v3.9.7 · SKILL.md 承诺 agent 可用 detected_style_override 覆盖风格判定，
+        # 但此前全仓库没有消费方（死字段）。这里补上消费逻辑。
+        _style_override = ag.get("detected_style_override")
+        if _style_override:
+            style_label = _style_override
+        else:
+            style_label = detect_style(feat_for_style, raw)
         adj = apply_style_weights(panel.get("investors", []), dims_scored, style_label)
         fund_score = adj["fundamental_score"]
         if consensus_valid:
@@ -1382,25 +1486,27 @@ def generate_synthesis(raw: dict, dims_scored: dict, panel: dict, agent_analysis
             "data_perspective": {
                 "trend": f"{kline.get('stage', '—')}",
                 "price": f"¥{price}" if price else "—",
-                "volume": "—",
+                # v3.9.7 · 原实现硬编码 "—"，20 日平均成交量明明是现成的
+                # （kline 的 candles 不含量，改从 17_sentiment 取）
+                "volume": _fmt_volume((raw.get("dimensions", {}).get("17_sentiment") or {}).get("data") or {}),
                 "chips": kline.get("ma_align", "—"),
             },
             "intelligence": {
                 # v3.9.4 · 不再虚构 "近期新闻 + 公告已采集" · 用真实事件数
                 "news": f"已采集 {len((d21.get('catalyst_calendar') or {}).get('events') or [])} 项催化剂事件",
                 "risks": risks[:3],
-                "catalysts": [
-                    e.get("event", "季报")[:30]
-                    for e in ((d21.get("catalyst_calendar") or {}).get("events") or [])
-                    if e.get("impact") in ("high", "medium")
-                ][:3] or ["暂无明确催化剂"],
+                # v3.9.7 · 原实现把 high/medium 的**历史**事件也当"催化剂"列出
+                # （NVDA 案例里出现了「董事减持」），语义错误。改为优先前瞻事件。
+                "catalysts": (
+                    [e.get("event", "季报")[:34]
+                     for e in ((d21.get("catalyst_calendar") or {}).get("events") or [])
+                     if e.get("category") != "past" and e.get("impact") in ("high", "medium")][:3]
+                    or [e.get("event", "季报")[:34]
+                        for e in ((d21.get("catalyst_calendar") or {}).get("events") or [])
+                        if e.get("category") != "past"][:3]
+                    or ["暂无明确催化剂"]
+                ),
             },
-            "battle_plan": {
-                "entry": f"¥{round(price * 0.92, 2) if price else '—'}",
-                # v3.9.4 · 不再虚构 "50% 起步" · 无依据的仓位比例删掉，改为分批建仓提示
-                "position": "分批建仓 · 勿满仓",
-                "stop": f"¥{round(price * 0.85, 2) if price else '—'}",
-                "target": f"¥{round(price * 1.25, 2) if price else '—'}",
-            },
+            "battle_plan": _battle_plan_from_zones(ag, price, kline),
         },
     }
